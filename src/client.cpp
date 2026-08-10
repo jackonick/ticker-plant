@@ -30,6 +30,11 @@ int main() {
     const int sizeWidth = 10;
     const int qConditionWidth = 10;
     const int latencyWidth = 14;
+    const int plWidth = 14;
+
+    int32_t packets_lost = 0;
+    int32_t current_seq = tick.seq_number;
+    int32_t last_seq = current_seq - 1;
 
     std::cout << std::left
         << std::setw(timestampWidth) << "timestamp"
@@ -41,6 +46,7 @@ int main() {
         << std::setw(sizeWidth) << "asksz"
         << std::setw(qConditionWidth) << "cond"
         << std::setw(latencyWidth) << "latency(ms)"
+        << std::setw(timestampWidth) << "packet loss"
         << std::endl;
 
     while (true) {
@@ -57,6 +63,10 @@ int main() {
         if (bytesReceived != 36) {
             std::cerr << "bytes not received \n";
             continue;
+        }
+
+        if (current_seq != last_seq + 1) {
+            ++packets_lost;
         }
 
         size_t offset = 0;
@@ -77,7 +87,7 @@ int main() {
         std::memcpy(&tick.quote_condition, buffer + offset, sizeof(tick.quote_condition));
         offset += sizeof(tick.quote_condition);
 
-        
+
         int64_t receivedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
             receivedAt.time_since_epoch()).count();
         int64_t latencyNs = receivedNs - tick.timestamp_ns;
@@ -93,6 +103,7 @@ int main() {
             << std::setw(sizeWidth) << tick.ask_size
             << std::setw(qConditionWidth) << tick.quote_condition
             << std::setw(latencyWidth) << latencyMs
+            << std::setw(plWidth) << packets_lost
             << std::endl;
     }
 
