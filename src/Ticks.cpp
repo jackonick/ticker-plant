@@ -6,21 +6,16 @@
 #include <string>
 #include <cmath>
 #include <chrono>
+#include "ticker.h"
+#include <ws2tcpip.h>
+#include <cstring>
+#include <thread>
+#include <queue>
+#include <mutex>
 
+#pragma comment(lib, "ws2_32.lib")
 
-struct QuoteTick {
-    int64_t timestamp_ns;
-    int32_t symbol_id;
-    int32_t seq_number; //per stream, counts packets: last_seq + 1
-    int32_t bid_price; //highest buy
-    int32_t ask_price; //highest sell
-    int32_t bid_size; //volume available at bid 
-    int32_t ask_size; //vol at ask
-    int32_t quote_condition;
-};
-
-
-QuoteTick createTicks(std::pair<const int32_t, int32_t>& pair, std::mt19937& gen, int32_t& seq_number, int64_t& ns) { //last_prices is passed by reference
+QuoteTick createTicks(std::pair<const int32_t, int32_t>& pair, const std::mt19937& gen, int32_t& seq_number, int64_t& ns) { //last_prices is passed by reference
     QuoteTick tick{};
 
     int32_t drift{ 0 };
@@ -29,33 +24,31 @@ QuoteTick createTicks(std::pair<const int32_t, int32_t>& pair, std::mt19937& gen
     std::normal_distribution<double> zDist(0.0, 1.0);
     double z = zDist(gen);
 
-
     double old_price = pair.second;
 
-    double new_price = old_price * exp((drift - 0.5 * (volatility * volatility)) //GBM price movement
+    double new_price = old_price * exp((drift - 0.5 * (volatility * volatility)) 
         * dt + volatility * sqrt(dt) * z);
 
-    pair.second = new_price; //write new GBM price into old price on map
+    pair.second = new_price; 
     tick.symbol_id = pair.first;
 
-    double spread{ new_price * 0.005 }; //calc spread for bidask prices in tick struct
+    double spread{ new_price * 0.005 }; 
 
     double bid_price = static_cast<int32_t>(new_price - spread / 2);
     double ask_price = static_cast<int32_t>(new_price + spread / 2);
 
     std::uniform_int_distribution<int32_t> randomSize(1, 10000);
-    int32_t bid_size = randomSize(gen); //calculate size randomly from 1 to 10000 lots for tick struct
+    int32_t bid_size = randomSize(gen); 
     int32_t ask_size = randomSize(gen);
 
     ++seq_number;
 
     std::uniform_int_distribution<int32_t> randomNs(1000, 1000000);
-    //increment timestamp from 1 micro to 1 millisecond
     ns += randomNs(gen);
 
     tick.bid_price = bid_price;
     tick.ask_price = ask_price;
-    tick.bid_size = bid_size; //store info back into tick struct
+    tick.bid_size = bid_size;
     tick.ask_size = ask_size;
     tick.seq_number = seq_number;
     tick.timestamp_ns = ns;
@@ -63,29 +56,6 @@ QuoteTick createTicks(std::pair<const int32_t, int32_t>& pair, std::mt19937& gen
 
     return tick;
 }
-
-
-void writeTicks(std::vector<QuoteTick>& newTicks) {
-    std::ofstream outf("ticks.bin", std::ios::binary);
-
-    if (!outf.is_open()) {
-        std::cerr << "couldnt open ticks.bin \n";
-        return;
-    }
-    for (const auto& t : newTicks) {
-        outf.write(reinterpret_cast<const char*>(&t.timestamp_ns), sizeof(t.timestamp_ns));
-        outf.write(reinterpret_cast<const char*>(&t.symbol_id), sizeof(t.symbol_id));
-        outf.write(reinterpret_cast<const char*>(&t.seq_number), sizeof(t.seq_number));
-        outf.write(reinterpret_cast<const char*>(&t.bid_price), sizeof(t.bid_price));
-        outf.write(reinterpret_cast<const char*>(&t.ask_price), sizeof(t.ask_price));
-        outf.write(reinterpret_cast<const char*>(&t.bid_size), sizeof(t.bid_size));
-        outf.write(reinterpret_cast<const char*>(&t.ask_size), sizeof(t.ask_size));
-        outf.write(reinterpret_cast<const char*>(&t.quote_condition), sizeof(t.quote_condition));
-    }
-    outf.close();
-    
-}
-
 
 std::vector<int32_t> loadIds() {
     std::ifstream file("tickerIds.jack");
@@ -109,8 +79,107 @@ std::vector<int32_t> loadIds() {
     return tickers;
 }
 
+// Receiver thread function - listens for incoming messages on port 5000
+void receiverThread(SOCKET sock, std::queue<QuoteTick>& missedTicks, std::mutex& tickMutex, sockaddr_in& clientAddr) {
+
+    char recvBuffer[sizeof(int32_t)];
+    sockaddr_in senderAddr{};
+    int senderAddrLen = sizeof(senderAddr);
+
+    while (true) {
+        int recvLen = recvfrom(sock, recvBuffer, sizeof(recvBuffer), 0,
+            reinterpret_cast<sockaddr*>(&senderAddr), &senderAddrLen);
+
+        if (recvLen > 0) {
+            // Deserialize received value
+            int32_t receivedValue = *reinterpret_cast<int32_t*>(recvBuffer);
+
+            if (receivedValue == 42) {
+                std::cout << ">>> Received missing packet identifier from client. Sending missed packet...\n";
+
+                // Lock the mutex to safely access missed ticks
+                {
+                    std::lock_guard<std::mutex> lock(tickMutex);
+
+                    if (!missedTicks.empty()) {
+                        QuoteTick missedTick = missedTicks.front();
+                        missedTicks.pop();
+
+                        // Serialize the missed tick and send it back
+                        char resendBuffer[36];
+                        size_t offset = 0;
+
+                        std::memcpy(resendBuffer + offset, &missedTick.timestamp_ns, sizeof(missedTick.timestamp_ns));
+                        offset += sizeof(missedTick.timestamp_ns);
+
+                        std::memcpy(resendBuffer + offset, &missedTick.symbol_id, sizeof(missedTick.symbol_id));
+                        offset += sizeof(missedTick.symbol_id);
+
+                        std::memcpy(resendBuffer + offset, &missedTick.seq_number, sizeof(missedTick.seq_number));
+                        offset += sizeof(missedTick.seq_number);
+
+                        std::memcpy(resendBuffer + offset, &missedTick.bid_price, sizeof(missedTick.bid_price));
+                        offset += sizeof(missedTick.bid_price);
+
+                        std::memcpy(resendBuffer + offset, &missedTick.ask_price, sizeof(missedTick.ask_price));
+                        offset += sizeof(missedTick.ask_price);
+
+                        std::memcpy(resendBuffer + offset, &missedTick.bid_size, sizeof(missedTick.bid_size));
+                        offset += sizeof(missedTick.bid_size);
+
+                        std::memcpy(resendBuffer + offset, &missedTick.ask_size, sizeof(missedTick.ask_size));
+                        offset += sizeof(missedTick.ask_size);
+
+                        std::memcpy(resendBuffer + offset, &missedTick.quote_condition, sizeof(missedTick.quote_condition));
+                        offset += sizeof(missedTick.quote_condition);
+
+                        sendto(sock, resendBuffer, sizeof(resendBuffer), 0,
+                            reinterpret_cast<sockaddr*>(&clientAddr), sizeof(clientAddr));
+
+                        std::cout << ">>> Resent missed tick for symbol " << missedTick.symbol_id << "\n";
+                    }
+                    else {
+                        std::cout << ">>> No missed ticks to resend.\n";
+                    }
+                }
+            }
+        }
+    }
+}
 
 int main() {
+    WSADATA wsaData;
+    WSAStartup(MAKEWORD(2, 2), &wsaData);
+    SOCKET sock = socket(AF_INET, SOCK_DGRAM, 0);
+
+    // Bind socket to port 5000 to receive data
+    sockaddr_in serverAddr{};
+    serverAddr.sin_family = AF_INET;
+    serverAddr.sin_port = htons(5000);
+    serverAddr.sin_addr.s_addr = INADDR_ANY;  // Listen on all interfaces
+
+    if (bind(sock, reinterpret_cast<sockaddr*>(&serverAddr), sizeof(serverAddr)) == SOCKET_ERROR) {
+        std::cerr << "Bind failed: " << WSAGetLastError() << "\n";
+        closesocket(sock);
+        WSACleanup();
+        return -1;
+    }
+
+    sockaddr_in clientAddr{};
+    clientAddr.sin_family = AF_INET;
+    clientAddr.sin_port = htons(5000);
+    inet_pton(AF_INET, "10.0.0.92", &clientAddr.sin_addr);
+
+    std::cout << "Server bound on port 5000. Listening and sending...\n";
+
+    // Queue to store missed ticks and mutex for thread safety
+    std::queue<QuoteTick> missedTicks;
+    std::mutex tickMutex;
+
+    // Start receiver thread
+    std::thread receiver(receiverThread, sock, std::ref(missedTicks), std::ref(tickMutex), std::ref(clientAddr));
+    receiver.detach();  // Detach so thread runs independently
+
     std::vector<int32_t> ids = loadIds();
     if (ids.empty()) {
         std::cerr << "failed to load id's\n";
@@ -132,30 +201,57 @@ int main() {
         std::cout << pair.first << " ," << pair.second << "\n";
     }
 
-    std::vector<QuoteTick> newTicks;
     int32_t seq_number{ 1 };
-
     auto now = std::chrono::system_clock::now();
     int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
 
-    for (auto& pair : last_prices) {
-        newTicks.push_back(createTicks(pair, gen, seq_number, ns));
+    while (true) {
+        for (auto& pair : last_prices) {
+            QuoteTick tick = createTicks(pair, gen, seq_number, ns);
+
+            char buffer[36];
+            size_t offset = 0;
+
+            std::memcpy(buffer + offset, &tick.timestamp_ns, sizeof(tick.timestamp_ns));
+            offset += sizeof(tick.timestamp_ns);
+
+            std::memcpy(buffer + offset, &tick.symbol_id, sizeof(tick.symbol_id));
+            offset += sizeof(tick.symbol_id);
+
+            std::memcpy(buffer + offset, &tick.seq_number, sizeof(tick.seq_number));
+            offset += sizeof(tick.seq_number);
+
+            std::memcpy(buffer + offset, &tick.bid_price, sizeof(tick.bid_price));
+            offset += sizeof(tick.bid_price);
+
+            std::memcpy(buffer + offset, &tick.ask_price, sizeof(tick.ask_price));
+            offset += sizeof(tick.ask_price);
+
+            std::memcpy(buffer + offset, &tick.bid_size, sizeof(tick.bid_size));
+            offset += sizeof(tick.bid_size);
+
+            std::memcpy(buffer + offset, &tick.ask_size, sizeof(tick.ask_size));
+            offset += sizeof(tick.ask_size);
+
+            std::memcpy(buffer + offset, &tick.quote_condition, sizeof(tick.quote_condition));
+            offset += sizeof(tick.quote_condition);
+
+            for (size_t i = 0; i < sizeof(buffer); ++i) {
+                printf("%02X ", static_cast<unsigned char>(buffer[i]));
+            }
+            printf("\n");
+
+            sendto(sock, buffer, sizeof(buffer), 0,
+                reinterpret_cast<sockaddr*>(&clientAddr), sizeof(clientAddr));
+
+            std::cout << "sent tick for symbol " << tick.symbol_id << "\n";
+
+            // Add tick to missed queue (lock for thread safety)
+            {
+                std::lock_guard<std::mutex> lock(tickMutex);
+                missedTicks.push(tick);
+            }
+        }
     }
-
-    for (const auto& tick : newTicks) {
-        std::cout << "symbol id: " << tick.symbol_id << " \n";
-        std::cout << "sequence number: " << tick.seq_number << " \n";
-        std::cout << "bid price: " << tick.bid_price << " \n";
-        std::cout << "ask price: " << tick.ask_price << " \n";
-        std::cout << "bid size: " << tick.bid_size << " \n";
-        std::cout << "ask size: " << tick.ask_size << " \n";
-        std::cout << "timestamp: " << tick.timestamp_ns << " \n";
-        std::cout << "quote condition: " << tick.quote_condition << " \n";
-        std::cout << " \n";
-
-    }
-
-    writeTicks(newTicks);
-
     return 0;
 }
